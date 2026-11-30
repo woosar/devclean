@@ -16,6 +16,8 @@ pub struct CleanJob {
     pub done_bytes: u64,
     pub freed: u64,
     pub failed: usize,
+    /// Bytes streamed via `Freed` for the relic in progress.
+    pub current_freed: u64,
     pub current: PathBuf,
     pub started: Instant,
 }
@@ -31,6 +33,7 @@ impl CleanJob {
             done_bytes: 0,
             freed: 0,
             failed: 0,
+            current_freed: 0,
             current: PathBuf::new(),
             started: Instant::now(),
         }

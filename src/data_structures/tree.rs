@@ -160,15 +160,29 @@ impl Tree {
 
     /// Reload everything from disk, keeping expanded folders and the selection.
     pub fn rebuild(&mut self) {
-        let expanded: Vec<PathBuf> = self.nodes.iter().filter(|n| n.expanded).map(|n| n.path.clone()).collect();
+        let expanded = self.expanded_paths();
         let selected = self.selected().map(|n| n.path.clone());
         self.reset_nodes();
-        for path in &expanded {
+        self.restore(&expanded, selected.as_deref());
+    }
+
+    /// Expanded folders, parents before children.
+    pub fn expanded_paths(&self) -> Vec<PathBuf> {
+        self.nodes.iter().filter(|n| n.expanded).map(|n| n.path.clone()).collect()
+    }
+
+    pub fn pinned_paths(&self) -> Vec<PathBuf> {
+        self.roots.iter().filter(|r| r.kind == RootKind::Pinned).map(|r| r.path.clone()).collect()
+    }
+
+    /// Re-expand `expanded` (parents first) and select `selected`, or its nearest visible ancestor.
+    pub fn restore(&mut self, expanded: &[PathBuf], selected: Option<&Path>) {
+        for path in expanded {
             if let Some(index) = self.nodes.iter().position(|n| &n.path == path) {
                 self.expand(index);
             }
         }
-        let Some(mut wanted) = selected else { return };
+        let Some(mut wanted) = selected.map(Path::to_path_buf) else { return };
         loop {
             if let Some(index) = self.nodes.iter().position(|n| n.path == wanted) {
                 self.state.select(Some(index));

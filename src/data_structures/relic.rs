@@ -13,6 +13,8 @@ pub struct Relic {
     pub kind: &'static str,
     pub bytes: u64,
     pub files: u64,
+    /// `false` while `bytes`/`files` are still being counted in the background.
+    pub measured: bool,
     pub selected: bool,
     pub error: Option<String>,
 }

@@ -30,6 +30,10 @@ impl Language {
         }
     }
 
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.tag() == tag)
+    }
+
     pub fn color(self) -> Color {
         match self {
             Language::Rust => Color::Rgb(240, 120, 60),

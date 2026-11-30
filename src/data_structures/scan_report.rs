@@ -38,6 +38,16 @@ impl ScanReport {
         self.relics.insert(pos, relic);
     }
 
+    /// Fill in the size of a relic found earlier and move it to its place in the size order.
+    pub fn apply_measure(&mut self, path: &Path, bytes: u64, files: u64) {
+        let Some(index) = self.relics.iter().position(|r| r.path == path) else { return };
+        let mut relic = self.relics.remove(index);
+        relic.bytes = bytes;
+        relic.files = files;
+        relic.measured = true;
+        self.insert_relic(relic);
+    }
+
     pub fn finish(&mut self, cancelled: bool) {
         self.cancelled = cancelled;
         self.elapsed = Some(self.started.elapsed());
