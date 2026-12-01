@@ -14,4 +14,6 @@ pub struct Finding {
     pub fixed_in: Option<String>,
     /// `false` when only a manifest range's lowest version is affected.
     pub confirmed: bool,
+    /// Manifest or lockfile the dependency was read from, relative to `project` when inside it.
+    pub source: String,
 }

@@ -111,7 +111,7 @@ pub struct ProjectStatus {
     pub scanned_at: Option<i64>,
     /// Reclaimable bytes found by the last relic scan.
     pub relic_bytes: Option<u64>,
-    /// Something the user should know, e.g. a VULNERABILITIES.md that was left alone.
+    /// Something the user should know, e.g. that no dependency list could be read.
     pub note: Option<String>,
 }
 

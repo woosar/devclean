@@ -676,6 +676,7 @@ impl App {
                     known.insert(status.path.clone(), status.clone());
                     report.add_project(status, findings);
                 }
+                Ok(VulnEvent::ReportWritten(path)) => job.report_file = Some(path),
                 Ok(VulnEvent::Finished { cancelled, error }) => finished = Some((cancelled, error)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -695,21 +696,23 @@ impl App {
         let findings = report.confirmed_count();
         let cached = report.cached_ratio().map_or(String::new(), |r| format!(" · {:.0}% cached", r * 100.0));
         let notes = report.projects.iter().filter(|p| p.note.is_some()).count();
+        let written =
+            job.report_file.as_ref().map_or(String::new(), |path| format!(" · report: {}", path.display()));
         self.vuln_job = None;
 
         if cancelled {
             self.notify("Dependency scan cancelled — showing partial results", Tone::Warn);
         } else if let Some(error) = error {
-            self.notify(format!("Incomplete: {error}"), Tone::Warn);
+            self.notify(format!("Incomplete: {error}{written}"), Tone::Warn);
         } else if vulnerable > 0 {
             self.notify(
-                format!("{vulnerable} of {projects} projects vulnerable · {findings} findings{cached}"),
+                format!("{vulnerable} of {projects} projects vulnerable · {findings} findings{cached}{written}"),
                 Tone::Warn,
             );
         } else if notes > 0 {
-            self.notify(format!("{projects} projects checked · {notes} with notes (see p){cached}"), Tone::Warn);
+            self.notify(format!("{projects} projects checked · {notes} with notes (see p){cached}{written}"), Tone::Warn);
         } else {
-            self.notify(format!("✔ {projects} projects checked · no known vulnerabilities{cached}"), Tone::Good);
+            self.notify(format!("✔ {projects} projects checked · no known vulnerabilities{cached}{written}"), Tone::Good);
         }
     }
 

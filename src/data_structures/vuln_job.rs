@@ -11,10 +11,12 @@ pub struct VulnJob {
     pub cancel: Arc<AtomicBool>,
     pub phase: &'static str,
     pub current: PathBuf,
+    /// Set once the scan wrote its VULNERABILITIES.md.
+    pub report_file: Option<PathBuf>,
 }
 
 impl VulnJob {
     pub fn new(rx: Receiver<VulnEvent>, cancel: Arc<AtomicBool>, root: PathBuf) -> Self {
-        Self { rx, cancel, phase: "finding projects", current: root }
+        Self { rx, cancel, phase: "finding projects", current: root, report_file: None }
     }
 }

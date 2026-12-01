@@ -1852,7 +1852,8 @@ fn discover_projects(
 }
 
 /// Discover projects, read their dependencies, look up what the store doesn't know yet,
-/// then write each project's status and VULNERABILITIES.md. Returns an error summary when
+/// then save each project's status and write one VULNERABILITIES.md covering all of them into
+/// `root`. Returns an error summary when
 /// lookups failed, so a partial result never passes for a clean one.
 #[allow(clippy::too_many_arguments)]
 fn vuln_scan(
@@ -1987,18 +1988,36 @@ fn vuln_scan(
         }
     }
 
+    let mut entries: Vec<ReportEntry> = Vec::with_capacity(collected.len());
     for (path, languages, deps) in collected {
         if cancelled() {
             return None;
         }
-        let _ = tx.send(VulnEvent::Progress { phase: "writing reports", current: path.clone() });
-        let result = finish_project(store, &path, languages, &deps, &failed, now);
-        match result {
-            Ok((status, findings)) => {
-                let _ = tx.send(VulnEvent::ProjectDone(status, findings));
+        let _ = tx.send(VulnEvent::Progress { phase: "saving results", current: path.clone() });
+        match finish_project(store, &path, languages, &deps, &failed, now) {
+            Ok((status, findings, failed_deps)) => {
+                let _ = tx.send(VulnEvent::ProjectDone(status.clone(), findings.clone()));
+                entries.push(ReportEntry { status, findings, collected: deps, failed: failed_deps });
             }
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
+    }
+
+    // One report in the scan root; per-project reports from earlier scans are removed.
+    let _ = tx.send(VulnEvent::Progress { phase: "writing report", current: root.to_path_buf() });
+    for entry in &entries {
+        if entry.status.path != root
+            && let Err(e) = remove_generated(&entry.status.path, REPORT_FILE)
+        {
+            errors.push(format!("{}: {e}", entry.status.path.display()));
+        }
+    }
+    let lookup_error = !failed.is_empty() || !errors.is_empty();
+    match write_generated(root, REPORT_FILE, &render_root_report(root, &entries, lookup_error, now)) {
+        Ok(path) => {
+            let _ = tx.send(VulnEvent::ReportWritten(path));
+        }
+        Err(e) => errors.push(e),
     }
 
     errors.dedup();
@@ -2009,7 +2028,17 @@ fn vuln_scan(
     }
 }
 
-/// Persist one project's dependencies, derive its status from the store and write its report.
+/// One scanned project, as the root report needs it.
+struct ReportEntry {
+    status: ProjectStatus,
+    findings: Vec<Finding>,
+    collected: Collected,
+    /// Checked dependencies whose lookup failed.
+    failed: Vec<Dependency>,
+}
+
+/// Persist one project's dependencies and derive its status from the store.
+/// Returns the status, the findings and the dependencies whose lookup failed.
 fn finish_project(
     store: &mut Store,
     path: &Path,
@@ -2017,14 +2046,15 @@ fn finish_project(
     collected: &Collected,
     failed: &HashSet<(Ecosystem, String, String)>,
     now: i64,
-) -> rusqlite::Result<(ProjectStatus, Vec<Finding>)> {
+) -> rusqlite::Result<(ProjectStatus, Vec<Finding>, Vec<Dependency>)> {
     store.replace_project_deps(path, &collected.deps)?;
     let findings = store.project_findings(path)?;
-    let failed_deps: Vec<&Dependency> = collected
+    let failed_deps: Vec<Dependency> = collected
         .deps
         .iter()
         .filter(|d| d.spec != SpecKind::Unchecked)
         .filter(|d| failed.contains(&(d.ecosystem, d.name.clone(), d.version.clone())))
+        .cloned()
         .collect();
     let confirmed = findings.iter().filter(|f| f.confirmed).count();
     let possible = findings.len() - confirmed;
@@ -2053,12 +2083,8 @@ fn finish_project(
     if collected.coverage == Coverage::None {
         project.note = Some("no readable dependency list".into());
     }
-    let report = render_vulnerabilities_md(&project, collected, &findings, &failed_deps, now);
-    if let Err(e) = write_generated(path, REPORT_FILE, &report) {
-        project.note = Some(e);
-    }
     store.save_status(&project, now)?;
-    Ok((project, findings))
+    Ok((project, findings, failed_deps))
 }
 
 // ======================================================================== report
@@ -2078,6 +2104,17 @@ fn write_generated(dir: &Path, file_name: &str, content: &str) -> Result<PathBuf
     }
     fs::write(&path, content).map_err(|e| format!("cannot write {file_name}: {e}"))?;
     Ok(path)
+}
+
+/// Delete a report devclean wrote earlier; a file it did not write, or no file, is left alone.
+fn remove_generated(dir: &Path, file_name: &str) -> Result<(), String> {
+    let path = dir.join(file_name);
+    match fs::read_to_string(&path) {
+        Ok(existing) if existing.trim_start().starts_with(REPORT_MARKER) => {
+            fs::remove_file(&path).map_err(|e| format!("cannot remove old {file_name}: {e}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Write FIX_PLAN.md for `report` into its root folder; returns the file and the number of packages.
@@ -2203,7 +2240,7 @@ fn render_fix_plan(report: &VulnReport, now: i64) -> String {
         let _ = writeln!(
             md,
             "> **Incomplete:** some dependencies could not be checked, so this plan may miss fixes. \
-             See each project's VULNERABILITIES.md and run the scan again."
+             See VULNERABILITIES.md and run the scan again."
         );
         if let Some(error) = &report.error {
             let _ = writeln!(md, ">\n> Scan error: {error}");
@@ -2299,71 +2336,135 @@ fn render_fix_plan(report: &VulnReport, now: i64) -> String {
     md
 }
 
-fn render_vulnerabilities_md(
-    project: &ProjectStatus,
-    collected: &Collected,
-    findings: &[Finding],
-    failed: &[&Dependency],
-    now: i64,
-) -> String {
+/// `lockfile` for files holding resolved versions, `manifest` for everything else.
+fn source_kind(source: &str) -> &'static str {
+    const LOCKFILES: [&str; 8] = [
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "uv.lock",
+        "Pipfile.lock",
+        "project.assets.json",
+    ];
+    let name = Path::new(source).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if LOCKFILES.iter().any(|l| name.eq_ignore_ascii_case(l)) { "lockfile" } else { "manifest" }
+}
+
+/// A dependency's source file as shown in the root report: relative to `root` when below it.
+fn root_source(root: &Path, project: &Path, source: &str) -> String {
+    relative_project(root, &project.join(source))
+}
+
+/// The single VULNERABILITIES.md for everything below `root`. Each finding names the manifest
+/// or lockfile it was read from; an advisory hitting the same package version in several
+/// files is listed once with all of them.
+fn render_root_report(root: &Path, entries: &[ReportEntry], lookup_error: bool, now: i64) -> String {
     use std::fmt::Write;
     let mut md = String::new();
     let date = format_timestamp(now);
-    let unchecked: Vec<&Dependency> = collected.deps.iter().filter(|d| d.spec == SpecKind::Unchecked).collect();
-    let checked = collected.deps.len() - unchecked.len();
-    let coverage = match collected.coverage {
-        Coverage::Exact => "exact: resolved versions from lockfiles".to_string(),
-        Coverage::Partial => {
-            "partial: some versions come from manifest declarations, not a lockfile. Transitive dependencies \
-             of those manifests are not covered, and ranges are checked at the lowest version they allow"
-                .to_string()
-        }
-        Coverage::None => "none: no dependency list could be read".to_string(),
-    };
-    let sources =
-        if collected.sources.is_empty() { "—".to_string() } else { collected.sources.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ") };
+    let count = |status: VulnStatus| entries.iter().filter(|e| e.status.status == status).count();
+
+    let mut files: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.collected.sources.iter().map(|s| root_source(root, &e.status.path, s)))
+        .collect();
+    files.sort();
+    files.dedup();
+    let lockfiles = files.iter().filter(|f| source_kind(f) == "lockfile").count();
+    let checked: usize =
+        entries.iter().map(|e| e.collected.deps.iter().filter(|d| d.spec != SpecKind::Unchecked).count()).sum();
+    let unchecked: usize = entries.iter().map(|e| e.collected.deps.len()).sum::<usize>() - checked;
 
     let _ = writeln!(md, "{REPORT_MARKER}: rewritten on every dependency scan -->");
     let _ = writeln!(md, "# Vulnerability report\n");
     let _ = writeln!(md, "| | |\n|---|---|");
-    let _ = writeln!(md, "| Project | `{}` |", project.path.display());
+    let _ = writeln!(md, "| Root | `{}` |", root.display());
     let _ = writeln!(md, "| Scanned | {date} |");
-    let _ = writeln!(md, "| Status | **{}** |", project.status.label());
-    let _ = writeln!(md, "| Coverage | {coverage} |");
-    let _ = writeln!(md, "| Read from | {sources} |");
-    let _ = writeln!(md, "| Dependencies | {checked} checked, {} unchecked |", unchecked.len());
+    let _ = writeln!(
+        md,
+        "| Projects | {} checked: {} vulnerable, {} possibly, {} incomplete, {} safe |",
+        entries.len(),
+        count(VulnStatus::Vulnerable),
+        count(VulnStatus::Possibly),
+        count(VulnStatus::Incomplete),
+        count(VulnStatus::Safe),
+    );
+    let _ = writeln!(md, "| Files read | {}: {lockfiles} lockfiles, {} manifests |", files.len(), files.len() - lockfiles);
+    let _ = writeln!(md, "| Dependencies | {checked} checked, {unchecked} unchecked |");
     let _ = writeln!(md, "| Advisory data | [OSV.dev](https://osv.dev) (GitHub Advisory DB, RustSec, PyPA, …) |\n");
 
-    if !failed.is_empty() {
+    let incomplete: Vec<&ReportEntry> = entries.iter().filter(|e| e.status.status == VulnStatus::Incomplete).collect();
+    if lookup_error || !incomplete.is_empty() {
         let _ = writeln!(
             md,
-            "> **Incomplete:** {} dependencies could not be looked up (network or OSV.dev error). \
-             This report does not show that they are safe. Run the scan again.\n",
-            failed.len()
+            "> **Incomplete:** some dependencies could not be checked (network or OSV.dev error, or no \
+             readable dependency list). This report does not show that they are safe. Run the scan again."
         );
+        for entry in &incomplete {
+            let note = entry.status.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default();
+            let _ = writeln!(md, ">\n> - `{}`{note}", relative_project(root, &entry.status.path));
+        }
+        md.push('\n');
     }
 
-    let (confirmed, possible): (Vec<&Finding>, Vec<&Finding>) = findings.iter().partition(|f| f.confirmed);
-    if findings.is_empty() {
-        if failed.is_empty() && collected.coverage != Coverage::None {
+    // Group by (advisory, package version, confirmed), keeping every place it was found.
+    type Use<'a> = (&'a ReportEntry, &'a Finding);
+    let mut groups: Vec<Vec<Use>> = Vec::new();
+    let mut index: HashMap<(&str, Ecosystem, &str, &str, bool), usize> = HashMap::new();
+    for entry in entries {
+        for finding in &entry.findings {
+            let key = (
+                finding.advisory.id.as_str(),
+                finding.ecosystem,
+                finding.package.as_str(),
+                finding.version.as_str(),
+                finding.confirmed,
+            );
+            let slot = *index.entry(key).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[slot].push((entry, finding));
+        }
+    }
+    groups.sort_by(|a, b| {
+        let (fa, fb) = (a[0].1, b[0].1);
+        fb.advisory
+            .severity
+            .cmp(&fa.advisory.severity)
+            .then_with(|| fa.package.cmp(&fb.package))
+            .then_with(|| compare_versions(&fa.version, &fb.version))
+            .then_with(|| fa.advisory.id.cmp(&fb.advisory.id))
+    });
+    let (confirmed, possible): (Vec<&Vec<Use>>, Vec<&Vec<Use>>) = groups.iter().partition(|g| g[0].1.confirmed);
+
+    if groups.is_empty() {
+        if !lookup_error && incomplete.is_empty() {
             let _ = writeln!(md, "**No known vulnerabilities** in the checked dependencies as of {date}.\n");
-            if collected.coverage == Coverage::Partial {
-                let _ = writeln!(md, "Coverage is partial: add a lockfile for a complete check.\n");
-            }
         }
     } else {
         let _ = writeln!(md, "## Summary\n\n| Severity | Confirmed | Range allows |\n|---|---:|---:|");
         for severity in Severity::DESCENDING {
-            let c = confirmed.iter().filter(|f| f.advisory.severity == severity).count();
-            let p = possible.iter().filter(|f| f.advisory.severity == severity).count();
+            let c = confirmed.iter().filter(|g| g[0].1.advisory.severity == severity).count();
+            let p = possible.iter().filter(|g| g[0].1.advisory.severity == severity).count();
             if c + p > 0 {
                 let _ = writeln!(md, "| {} | {c} | {p} |", severity.name());
             }
         }
         md.push('\n');
     }
+    if entries.iter().any(|e| e.status.coverage == Coverage::Partial) {
+        let _ = writeln!(
+            md,
+            "Some projects have no lockfile, so their versions come from manifest declarations. Transitive \
+             dependencies of those manifests are not covered, and ranges are checked at the lowest version \
+             they allow. Add a lockfile for a complete check.\n"
+        );
+    }
 
-    let section = |md: &mut String, title: &str, intro: &str, items: &[&Finding]| {
+    let section = |md: &mut String, title: &str, intro: &str, items: &[&Vec<Use>]| {
         if items.is_empty() {
             return;
         }
@@ -2372,13 +2473,13 @@ fn render_vulnerabilities_md(
             let _ = writeln!(md, "{intro}\n");
         }
         for severity in Severity::DESCENDING {
-            let group: Vec<&&Finding> = items.iter().filter(|f| f.advisory.severity == severity).collect();
+            let group: Vec<&&Vec<Use>> = items.iter().filter(|g| g[0].1.advisory.severity == severity).collect();
             if group.is_empty() {
                 continue;
             }
             let _ = writeln!(md, "### {}\n", severity.name());
-            for finding in group {
-                write_finding(md, finding, &collected.deps);
+            for uses in group {
+                write_finding(md, root, uses);
             }
         }
     };
@@ -2392,27 +2493,69 @@ fn render_vulnerabilities_md(
         &possible,
     );
 
+    let _ = writeln!(md, "## Projects\n");
+    let _ = writeln!(md, "| Project | Status | Coverage | Read from | Dependencies |\n|---|---|---|---|---|");
+    for entry in entries {
+        let sources = if entry.collected.sources.is_empty() {
+            "—".to_string()
+        } else {
+            entry
+                .collected
+                .sources
+                .iter()
+                .map(|s| format!("`{}` ({})", root_source(root, &entry.status.path, s), source_kind(s)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let unchecked = entry.collected.deps.iter().filter(|d| d.spec == SpecKind::Unchecked).count();
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | {} | {sources} | {} checked, {unchecked} unchecked |",
+            relative_project(root, &entry.status.path),
+            entry.status.status.label(),
+            entry.status.coverage.as_str(),
+            entry.collected.deps.len() - unchecked,
+        );
+    }
+    md.push('\n');
+
+    let dep_line = |entry: &ReportEntry, dep: &Dependency, what: &str| {
+        let source = root_source(root, &entry.status.path, &dep.source);
+        format!("- {} `{}` {what} in `{source}` ({})", dep.ecosystem.osv_name(), dep.name, source_kind(&dep.source))
+    };
+    let failed: Vec<String> =
+        entries.iter().flat_map(|e| e.failed.iter().map(move |d| dep_line(e, d, &d.version))).collect();
     if !failed.is_empty() {
         let _ = writeln!(md, "## Lookup failed\n");
-        for dep in failed {
-            let _ = writeln!(md, "- {} `{}` {} ({})", dep.ecosystem.osv_name(), dep.name, dep.version, dep.source);
+        for line in failed {
+            let _ = writeln!(md, "{line}");
         }
         md.push('\n');
     }
+    let unchecked: Vec<String> = entries
+        .iter()
+        .flat_map(|e| {
+            e.collected.deps.iter().filter(|d| d.spec == SpecKind::Unchecked).map(move |d| {
+                let requirement = if d.requirement.is_empty() { "no version" } else { d.requirement.as_str() };
+                dep_line(e, d, &format!("({requirement})"))
+            })
+        })
+        .collect();
     if !unchecked.is_empty() {
         let _ = writeln!(md, "## Unchecked dependencies\n");
         let _ = writeln!(md, "No registry version to check (git, path, workspace or missing version).\n");
-        for dep in unchecked {
-            let requirement = if dep.requirement.is_empty() { "no version" } else { dep.requirement.as_str() };
-            let _ = writeln!(md, "- {} `{}`: {requirement} ({})", dep.ecosystem.osv_name(), dep.name, dep.source);
+        for line in unchecked {
+            let _ = writeln!(md, "{line}");
         }
         md.push('\n');
     }
     md
 }
 
-fn write_finding(md: &mut String, finding: &Finding, deps: &[Dependency]) {
+/// One advisory on one package version, followed by every file it was found in.
+fn write_finding(md: &mut String, root: &Path, uses: &[(&ReportEntry, &Finding)]) {
     use std::fmt::Write;
+    let finding = uses[0].1;
     let advisory = &finding.advisory;
     let _ = writeln!(md, "#### `{}` {}: {}\n", finding.package, finding.version, advisory.display_id());
     if !advisory.summary.is_empty() {
@@ -2426,15 +2569,7 @@ fn write_finding(md: &mut String, finding: &Finding, deps: &[Dependency]) {
     md.push('\n');
     let score = advisory.score.map(|s| format!(" (CVSS {s:.1})")).unwrap_or_default();
     let _ = writeln!(md, "- **Severity:** {}{score}", advisory.severity.name());
-    let kind = if finding.direct { "direct" } else { "transitive" };
-    let _ = writeln!(md, "- **Package:** {} `{}` {} ({kind})", finding.ecosystem.osv_name(), finding.package, finding.version);
-    if !finding.confirmed
-        && let Some(dep) = deps.iter().find(|d| {
-            d.ecosystem == finding.ecosystem && d.name == finding.package && d.version == finding.version
-        })
-    {
-        let _ = writeln!(md, "- **Declared:** `{}` in {} (checked at {})", dep.requirement, dep.source, dep.version);
-    }
+    let _ = writeln!(md, "- **Package:** {} `{}` {}", finding.ecosystem.osv_name(), finding.package, finding.version);
     match &finding.fixed_in {
         Some(fixed) => {
             let hint = finding.ecosystem.upgrade_hint(&finding.package, fixed);
@@ -2446,6 +2581,27 @@ fn write_finding(md: &mut String, finding: &Finding, deps: &[Dependency]) {
     }
     if !advisory.published.is_empty() {
         let _ = writeln!(md, "- **Published:** {}", advisory.published.get(..10).unwrap_or(&advisory.published));
+    }
+    let _ = writeln!(md, "- **Found in:**");
+    let mut seen = HashSet::new();
+    for (entry, f) in uses {
+        let source = root_source(root, &entry.status.path, &f.source);
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        let kind = if f.direct { "direct" } else { "transitive" };
+        let declared = if f.confirmed {
+            String::new()
+        } else {
+            entry
+                .collected
+                .deps
+                .iter()
+                .find(|d| d.ecosystem == f.ecosystem && d.name == f.package && d.version == f.version)
+                .map(|d| format!(", declared `{}`, checked at {}", d.requirement, d.version))
+                .unwrap_or_default()
+        };
+        let _ = writeln!(md, "  - `{source}` ({}, {kind}{declared})", source_kind(&f.source));
     }
     let details = advisory.details.trim();
     if !details.is_empty() && details != advisory.summary {
@@ -3462,7 +3618,7 @@ fn draw_help(frame: &mut Frame) {
                 ("b", "switch relics / vulnerabilities panel"),
                 ("x", "export FIX_PLAN.md for the shown scan"),
                 ("p", "project map: filter, jump, forget"),
-                ("", "writes VULNERABILITIES.md into each project"),
+                ("", "writes one VULNERABILITIES.md into the scanned folder"),
             ],
         ),
         (
@@ -3977,6 +4133,8 @@ fastapi = "^0.110.0"
         fs::write(root.join("api/requirements.txt"), "requests==2.31.0\n").unwrap();
         touch(&root, "legacy/setup.py", 0);
         fs::write(root.join("legacy/VULNERABILITIES.md"), "# hand-written\n").unwrap();
+        // Left behind by an earlier per-project scan: removed now that the report lives in the root.
+        fs::write(root.join("api/VULNERABILITIES.md"), format!("{REPORT_MARKER}: old -->\n")).unwrap();
 
         let queried: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let query = |packages: &[(Ecosystem, String, String)]| -> Result<Vec<Vec<String>>, String> {
@@ -4008,13 +4166,21 @@ fastapi = "^0.110.0"
         assert_eq!(statuses["admin"].coverage, Coverage::Partial);
         assert_eq!(statuses["api"].status, VulnStatus::Safe);
         assert_eq!(statuses["legacy"].status, VulnStatus::Incomplete);
-        assert!(statuses["legacy"].note.as_deref().unwrap().contains("not written by devclean"));
+        assert!(statuses["legacy"].note.as_deref().unwrap().contains("no readable"));
 
-        let web = fs::read_to_string(root.join("web/VULNERABILITIES.md")).unwrap();
-        assert!(web.starts_with(REPORT_MARKER));
-        assert!(web.contains("CVE-2020-8203") && web.contains("4.17.19") && web.contains("npm install lodash@4.17.19"));
-        let api = fs::read_to_string(root.join("api/VULNERABILITIES.md")).unwrap();
-        assert!(api.contains("No known vulnerabilities"));
+        // One report in the root, naming the file each finding came from.
+        let report = fs::read_to_string(root.join(REPORT_FILE)).unwrap();
+        assert!(report.starts_with(REPORT_MARKER));
+        assert!(report.contains("CVE-2020-8203") && report.contains("npm install lodash@4.17.19"));
+        let web_lock = Path::new("web").join("package-lock.json").display().to_string();
+        let admin_manifest = Path::new("admin").join("package.json").display().to_string();
+        assert!(report.contains(&format!("`{web_lock}` (lockfile, direct)")), "{report}");
+        assert!(report.contains(&format!("`{admin_manifest}` (manifest, direct)")), "{report}");
+        // lodash 4.17.15 in both projects is one entry with two sources.
+        assert_eq!(report.matches("#### `lodash` 4.17.15").count(), 1, "{report}");
+        for project in ["web", "admin", "api"] {
+            assert!(!root.join(project).join(REPORT_FILE).exists(), "{project} still has a report");
+        }
         assert_eq!(fs::read_to_string(root.join("legacy/VULNERABILITIES.md")).unwrap(), "# hand-written\n");
 
         // Second run: everything is cached, nothing is queried.
@@ -4033,7 +4199,14 @@ fastapi = "^0.110.0"
                 assert_ne!(status.status, VulnStatus::Safe, "{} passed as safe", status.path.display());
             }
         }
-        assert!(fs::read_to_string(root.join("api/VULNERABILITIES.md")).unwrap().contains("Incomplete"));
+        assert!(fs::read_to_string(root.join(REPORT_FILE)).unwrap().contains("Incomplete"));
+
+        // A hand-written report in the root is never overwritten, and the scan says so.
+        fs::write(root.join(REPORT_FILE), "# mine\n").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let error = vuln_scan(&root, &[], &mut store, false, &AtomicBool::new(false), &tx, &query, &fetch);
+        assert!(error.unwrap().contains("not written by devclean"));
+        assert_eq!(fs::read_to_string(root.join(REPORT_FILE)).unwrap(), "# mine\n");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -4058,6 +4231,7 @@ fastapi = "^0.110.0"
             },
             fixed_in: fixed.map(Into::into),
             confirmed: true,
+            source: "package-lock.json".into(),
         }
     }
 
@@ -4190,6 +4364,7 @@ fastapi = "^0.110.0"
             advisory,
             fixed_in: Some("4.17.19".into()),
             confirmed: true,
+            source: "package-lock.json".into(),
         };
         app.known.insert(web.clone(), status.clone());
         let mut safe = ProjectStatus::unscanned(root.join("rust_app"), vec![Language::Rust]);

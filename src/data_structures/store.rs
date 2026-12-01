@@ -235,7 +235,8 @@ impl Store {
     pub fn project_findings(&self, project: &Path) -> rusqlite::Result<Vec<Finding>> {
         let mut statement = self.conn.prepare(
             "SELECT d.ecosystem, d.name, d.version, d.spec, d.direct, v.fixed_in,
-                    a.id, a.aliases, a.summary, a.details, a.severity, a.score, a.published, a.modified, a.refs
+                    a.id, a.aliases, a.summary, a.details, a.severity, a.score, a.published, a.modified, a.refs,
+                    d.source
              FROM project_deps d
              JOIN package_vulns v ON v.ecosystem = d.ecosystem AND v.name = d.name AND v.version = d.version
              JOIN advisories a ON a.id = v.vuln_id
@@ -394,5 +395,6 @@ fn row_finding(project: &Path, row: &Row) -> rusqlite::Result<Finding> {
             references: parse_list(&row.get::<_, String>(14)?),
             withdrawn: false,
         },
+        source: row.get(15)?,
     })
 }

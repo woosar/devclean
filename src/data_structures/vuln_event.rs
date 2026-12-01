@@ -11,6 +11,8 @@ pub enum VulnEvent {
     /// Unique package versions to check, and how many of them the store already knew.
     Packages { total: usize, cached: usize },
     ProjectDone(ProjectStatus, Vec<Finding>),
+    /// The combined VULNERABILITIES.md was written to this path in the scan root.
+    ReportWritten(PathBuf),
     /// `error` is set when lookups failed, so results may be incomplete.
     Finished { cancelled: bool, error: Option<String> },
 }
